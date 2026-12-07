@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/url"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/caarlos0/env/v11"
@@ -22,6 +23,7 @@ type Config struct {
 	OTelMetricInterval time.Duration `env:"OTEL_METRIC_EXPORT_INTERVAL_DURATION" envDefault:"5s"`
 
 	HTTPAddr        string        `env:"HTTP_ADDR" envDefault:":8080"`
+	GRPCAddr        string        `env:"GRPC_ADDR" envDefault:":9091"`
 	ShutdownTimeout time.Duration `env:"SHUTDOWN_TIMEOUT" envDefault:"10s"`
 
 	HTTPReadTimeout       time.Duration `env:"HTTP_READ_TIMEOUT" envDefault:"5s"`
@@ -43,8 +45,15 @@ type Config struct {
 	PositionWorkers       int           `env:"POSITION_WORKERS" envDefault:"4"`
 	PositionQueueSize     int           `env:"POSITION_QUEUE_SIZE" envDefault:"100"`
 	PositionScanBatchSize int           `env:"POSITION_SCAN_BATCH_SIZE" envDefault:"100"`
-	PushHTTPURL           string        `env:"PUSH_HTTP_URL,required"`
+	PushGRPCAddr          string        `env:"PUSH_GRPC_ADDR,required"`
 	PushRequestTimeout    time.Duration `env:"PUSH_REQUEST_TIMEOUT" envDefault:"1s"`
+
+	BrokerBrokers        []string      `env:"BROKER_BROKERS,required"`
+	BrokerRequestTimeout time.Duration `env:"BROKER_REQUEST_TIMEOUT" envDefault:"3s"`
+	TripEventsTopic      string        `env:"TRIP_EVENTS_TOPIC" envDefault:"trip.events.v1"`
+	TripCommandsTopic    string        `env:"TRIP_COMMANDS_TOPIC" envDefault:"trip.commands.v1"`
+	TripCommandsDLQTopic string        `env:"TRIP_COMMANDS_DLQ_TOPIC" envDefault:"trip.commands.v1.dlq"`
+	ConsumerGroup        string        `env:"CONSUMER_GROUP" envDefault:"trip-service"`
 }
 
 func Load() (*Config, error) {
@@ -71,7 +80,8 @@ func (c *Config) Validate() error {
 		"DATABASE_CONNECT_TIMEOUT": c.DatabaseConnectTimeout, "DATABASE_QUERY_TIMEOUT": c.DatabaseQueryTimeout,
 		"OTEL_METRIC_EXPORT_INTERVAL_DURATION": c.OTelMetricInterval,
 		"POSITION_CHECK_INTERVAL":              c.PositionCheckInterval, "POSITION_STALE_AFTER": c.PositionStaleAfter,
-		"PUSH_REQUEST_TIMEOUT": c.PushRequestTimeout,
+		"PUSH_REQUEST_TIMEOUT":   c.PushRequestTimeout,
+		"BROKER_REQUEST_TIMEOUT": c.BrokerRequestTimeout,
 	} {
 		if value <= 0 {
 			return fmt.Errorf("%s must be positive", name)
@@ -89,10 +99,8 @@ func (c *Config) Validate() error {
 	if c.PositionScanBatchSize <= 0 {
 		return errors.New("POSITION_SCAN_BATCH_SIZE must be positive")
 	}
-	pushURL, err := url.Parse(c.PushHTTPURL)
-	if err != nil || pushURL.Hostname() == "" || (pushURL.Scheme != "http" && pushURL.Scheme != "https") ||
-		pushURL.User != nil || pushURL.RawQuery != "" || pushURL.Fragment != "" {
-		return errors.New("PUSH_HTTP_URL must be an HTTP(S) base URL")
+	if err := c.validateMessaging(); err != nil {
+		return err
 	}
 	var level slog.Level
 	if err := level.UnmarshalText([]byte(c.LogLevel)); err != nil {
@@ -112,6 +120,31 @@ func (c *Config) Validate() error {
 	}
 	if c.OTelSamplerArg < 0 || c.OTelSamplerArg > 1 {
 		return errors.New("OTEL_TRACES_SAMPLER_ARG must be between 0 and 1")
+	}
+	return nil
+}
+
+func (c *Config) validateMessaging() error {
+	for name, value := range map[string]string{
+		"GRPC_ADDR": c.GRPCAddr, "PUSH_GRPC_ADDR": c.PushGRPCAddr,
+		"TRIP_EVENTS_TOPIC": c.TripEventsTopic, "TRIP_COMMANDS_TOPIC": c.TripCommandsTopic,
+		"TRIP_COMMANDS_DLQ_TOPIC": c.TripCommandsDLQTopic, "CONSUMER_GROUP": c.ConsumerGroup,
+	} {
+		if strings.TrimSpace(value) == "" {
+			return fmt.Errorf("%s must not be empty", name)
+		}
+	}
+	if len(c.BrokerBrokers) == 0 {
+		return errors.New("BROKER_BROKERS must not be empty")
+	}
+	for i, broker := range c.BrokerBrokers {
+		c.BrokerBrokers[i] = strings.TrimSpace(broker)
+		if c.BrokerBrokers[i] == "" {
+			return errors.New("BROKER_BROKERS must contain non-empty addresses")
+		}
+	}
+	if c.TripEventsTopic == c.TripCommandsTopic || c.TripEventsTopic == c.TripCommandsDLQTopic || c.TripCommandsTopic == c.TripCommandsDLQTopic {
+		return errors.New("event, command and DLQ topics must be distinct")
 	}
 	return nil
 }

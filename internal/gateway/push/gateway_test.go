@@ -1,113 +1,65 @@
-//go:generate go tool mockgen -destination mocks_test.go -package push net/http RoundTripper
+//go:generate go tool mockgen -destination mocks_test.go -package push github.com/staff768/avito_tripgo_staff768/internal/generated/push/v1 PushServiceClient
+
 package push
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
-	"io"
-	"net/http"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel/metric/noop"
 	"go.opentelemetry.io/otel/propagation"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 
+	pushv1 "github.com/staff768/avito_tripgo_staff768/internal/generated/push/v1"
 	"github.com/staff768/avito_tripgo_staff768/internal/model"
 )
 
-type responseBody struct {
-	io.Reader
-	closed bool
-}
-
-func (b *responseBody) Close() error {
-	b.closed = true
-	return nil
-}
-
 func TestRequestPosition(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		status int
-	}{
-		{name: "accepted", status: http.StatusAccepted},
-		{name: "client error", status: http.StatusBadRequest},
-		{name: "server error", status: http.StatusServiceUnavailable},
-		{name: "redirect", status: http.StatusTemporaryRedirect},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			gateway, transport := newTestGateway(t)
-			trip := model.StaleTrip{ID: uuid.New(), DriverID: uuid.New()}
-			body := &responseBody{Reader: strings.NewReader("{}")}
-			transport.EXPECT().RoundTrip(gomock.Any()).DoAndReturn(func(req *http.Request) (*http.Response, error) {
-				assertPushRequest(t, req, trip)
-				response := &http.Response{StatusCode: tc.status, Body: body, Header: http.Header{}}
-				response.Header.Set("Location", "/redirect")
-				return response, nil
-			})
-			err := gateway.RequestPosition(context.Background(), trip)
-			var status *statusError
-			if tc.status == http.StatusAccepted {
-				if err != nil {
-					t.Fatal(err)
+	for _, code := range []codes.Code{codes.OK, codes.Unavailable, codes.DeadlineExceeded, codes.ResourceExhausted} {
+		t.Run(code.String(), func(t *testing.T) {
+			ctx := t.Context()
+			tp := sdktrace.NewTracerProvider()
+			t.Cleanup(func() {
+				if err := tp.Shutdown(context.WithoutCancel(ctx)); err != nil {
+					t.Error(err)
 				}
-			} else if !errors.As(err, &status) || status.code != tc.status {
-				t.Fatalf("push status error = %v, want %d", err, tc.status)
+			})
+			gateway, err := New("localhost:9090", time.Second, tp, noop.NewMeterProvider(), propagation.TraceContext{})
+			if err != nil {
+				t.Fatal(err)
 			}
-			if !body.closed {
-				t.Fatal("response body remained open")
+			t.Cleanup(func() {
+				if err := gateway.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+			client := NewMockPushServiceClient(gomock.NewController(t))
+			gateway.client = client
+			trip := model.StaleTrip{ID: uuid.New(), DriverID: uuid.New()}
+			client.EXPECT().SendPush(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(ctx context.Context, req *pushv1.SendPushRequest, _ ...grpc.CallOption) (*pushv1.SendPushResponse, error) {
+					md, _ := metadata.FromOutgoingContext(ctx)
+					if _, ok := ctx.Deadline(); !ok || len(md.Get("traceparent")) != 1 {
+						t.Fatal("missing deadline or trace context")
+					}
+					if _, err := uuid.Parse(req.GetRequestId()); err != nil ||
+						req.GetRecipientId() != trip.DriverID.String() || req.GetData()["trip_id"] != trip.ID.String() ||
+						req.GetKind() != pushv1.PushKind_PUSH_KIND_REQUEST_POSITION {
+						t.Fatalf("unexpected push: %v", req)
+					}
+					return &pushv1.SendPushResponse{}, status.Error(code, "push result")
+				},
+			)
+			if err := gateway.RequestPosition(ctx, trip); status.Code(err) != code {
+				t.Fatalf("push error = %v, want %s", err, code)
 			}
 		})
-	}
-}
-
-func TestPushTransportFailure(t *testing.T) {
-	gateway, transport := newTestGateway(t)
-	cause := errors.New("network unavailable")
-	transport.EXPECT().RoundTrip(gomock.Any()).Return(nil, cause)
-	err := gateway.RequestPosition(context.Background(), model.StaleTrip{})
-	var status *statusError
-	if !errors.Is(err, cause) || errors.As(err, &status) {
-		t.Fatalf("push transport error = %v", err)
-	}
-}
-
-func newTestGateway(t *testing.T) (*Gateway, *MockRoundTripper) {
-	t.Helper()
-	tp := sdktrace.NewTracerProvider()
-	t.Cleanup(func() {
-		if err := tp.Shutdown(context.Background()); err != nil {
-			t.Error(err)
-		}
-	})
-	gateway, err := New("https://push.example", time.Second, tp, propagation.TraceContext{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	transport := NewMockRoundTripper(gomock.NewController(t))
-	gateway.client.Transport = transport
-	return gateway, transport
-}
-
-func assertPushRequest(t *testing.T, req *http.Request, trip model.StaleTrip) {
-	t.Helper()
-	defer func() { _ = req.Body.Close() }()
-	var payload struct {
-		RequestID string            `json:"request_id"`
-		Recipient uuid.UUID         `json:"recipient_id"`
-		Kind      string            `json:"kind"`
-		Data      map[string]string `json:"data"`
-	}
-	if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
-		t.Fatal(err)
-	}
-	if req.URL.Path != "/api/v1/push" || req.Method != http.MethodPost || req.Header.Get("traceparent") == "" ||
-		req.Header.Get("Content-Type") != "application/json" || payload.RequestID == "" ||
-		payload.Recipient != trip.DriverID || payload.Kind != "REQUEST_POSITION" || payload.Data["trip_id"] != trip.ID.String() {
-		t.Fatalf("push request = %v, payload = %+v", req, payload)
 	}
 }

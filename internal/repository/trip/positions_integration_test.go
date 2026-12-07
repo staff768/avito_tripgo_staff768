@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
+	"log/slog"
 	"slices"
 	"testing"
 	"time"
@@ -16,6 +18,8 @@ import (
 	"github.com/staff768/avito_tripgo_staff768/internal/infra/clock"
 	"github.com/staff768/avito_tripgo_staff768/internal/model"
 	repository "github.com/staff768/avito_tripgo_staff768/internal/repository/trip"
+	"github.com/staff768/avito_tripgo_staff768/internal/usecase/trip/finish"
+	"github.com/staff768/avito_tripgo_staff768/internal/usecase/trip/get"
 	"github.com/staff768/avito_tripgo_staff768/internal/usecase/trip/positions"
 )
 
@@ -45,11 +49,19 @@ func (r failingPositionRepository) InsertPosition(ctx context.Context, point mod
 func TestPositionsTransactionAndOrder(t *testing.T) {
 	f := setup(t)
 	effects := &positionEffects{}
-	usecase := positions.New(f.tx, f.trips, effects, effects, clock.Clock{})
+	hub := positions.NewSubscriptions(1)
+	t.Cleanup(hub.Close)
+	lookup := get.New(f.trips)
+	usecase := positions.WithSubscriptions(positions.New(f.tx, f.trips, effects, effects, clock.Clock{}), lookup, hub)
 	trip, err := f.trips.Create(f.ctx, newTrip(t, uuid.New()))
 	if err != nil {
 		t.Fatal(err)
 	}
+	sub, err := usecase.Watch(f.ctx, trip.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(sub.Close)
 	latest := time.Now().UTC().Truncate(time.Microsecond)
 	earlier := latest.Add(-time.Hour)
 	ids := make([]int64, 0, 3)
@@ -59,12 +71,28 @@ func TestPositionsTransactionAndOrder(t *testing.T) {
 			t.Fatal(err)
 		}
 		ids = append(ids, point.ID)
+		select {
+		case update := <-sub.Updates():
+			if update != point {
+				t.Fatalf("stream update = %+v, want %+v", update, point)
+			}
+		default:
+			t.Fatal("committed position was not published")
+		}
 	}
 	forced := errors.New("fail after inserting point")
-	failing := positions.New(f.tx, failingPositionRepository{TripRepository: f.trips, err: forced}, effects, effects, clock.Clock{})
+	failing := positions.WithSubscriptions(
+		positions.New(f.tx, failingPositionRepository{TripRepository: f.trips, err: forced}, effects, effects, clock.Clock{}),
+		lookup, hub,
+	)
 	_, err = failing.Save(f.ctx, model.Position{TripID: trip.ID, RecordedAt: latest.Add(time.Second)})
 	if !errors.Is(err, forced) {
 		t.Fatalf("save failure = %v", err)
+	}
+	select {
+	case point := <-sub.Updates():
+		t.Fatalf("rolled-back position was published: %+v", point)
+	default:
 	}
 	fetched, err := f.trips.GetByID(f.ctx, trip.ID)
 	if err != nil || fetched.LastPositionAt == nil || !fetched.LastPositionAt.Equal(latest) {
@@ -86,6 +114,77 @@ func TestPositionsTransactionAndOrder(t *testing.T) {
 	}
 	if effects.saved != 3 || !slices.Equal(effects.cancelled, []uuid.UUID{trip.ID, trip.ID, trip.ID}) {
 		t.Fatalf("side effects = %+v", effects)
+	}
+}
+
+type blockedPositionObserver struct {
+	committed chan struct{}
+	release   chan struct{}
+}
+
+func (o blockedPositionObserver) PositionSaved(ctx context.Context) {
+	close(o.committed)
+	select {
+	case <-o.release:
+	case <-ctx.Done():
+	}
+}
+
+type finishEffects struct{}
+
+func (finishEffects) Completed(context.Context)                 {}
+func (finishEffects) TripCompleted(context.Context, model.Trip) {}
+
+func TestFinishWaitsForCommittedPositionNotification(t *testing.T) {
+	f := setup(t)
+	hub := positions.NewSubscriptions(1)
+	t.Cleanup(hub.Close)
+	observer := blockedPositionObserver{committed: make(chan struct{}), release: make(chan struct{})}
+	save := positions.WithSubscriptions(
+		positions.New(f.tx, f.trips, &positionEffects{}, observer, clock.Clock{}), get.New(f.trips), hub,
+	)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	complete := finish.PublishAfter(finish.New(f.tx, f.trips, f.history, clock.Clock{}, finishEffects{}, logger), finishEffects{}, hub)
+	trip, err := f.trips.Create(f.ctx, newTrip(t, uuid.New()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub, err := save.Watch(f.ctx, trip.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(sub.Close)
+	saveCtx, cancelSave := context.WithCancel(f.ctx)
+	saved := make(chan error, 1)
+	t.Cleanup(func() {
+		cancelSave()
+		if err := <-saved; err != nil {
+			t.Error(err)
+		}
+	})
+	go func() {
+		_, err := save.Save(saveCtx, model.Position{TripID: trip.ID, RecordedAt: time.Now().UTC()})
+		saved <- err
+	}()
+	select {
+	case <-observer.committed:
+	case <-f.ctx.Done():
+		t.Fatal("position did not commit")
+	}
+	finishCtx, cancelFinish := context.WithTimeout(f.ctx, 100*time.Millisecond)
+	defer cancelFinish()
+	if _, err := complete.Execute(finishCtx, trip.ID); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("finish while notification was pending: %v", err)
+	}
+	close(observer.release)
+	if _, err := complete.Execute(f.ctx, trip.ID); err != nil {
+		t.Fatal(err)
+	}
+	if point, ok := <-sub.Updates(); !ok || point.TripID != trip.ID {
+		t.Fatalf("subscription lost the committed point: %v", point)
+	}
+	if _, ok := <-sub.Updates(); ok {
+		t.Fatal("finished subscription remains open")
 	}
 }
 
