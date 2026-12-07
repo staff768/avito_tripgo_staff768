@@ -19,6 +19,7 @@ import (
 	"github.com/joho/godotenv"
 	"github.com/pressly/goose/v3"
 	"go.opentelemetry.io/otel/metric/noop"
+	"go.opentelemetry.io/otel/trace"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
 
 	domain "github.com/staff768/avito_tripgo_staff768/internal/domain/trip"
@@ -38,6 +39,11 @@ type fixture struct {
 }
 
 func setup(t *testing.T) fixture {
+	t.Helper()
+	return setupWithTracer(t, tracenoop.NewTracerProvider())
+}
+
+func setupWithTracer(t *testing.T, tp trace.TracerProvider) fixture {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	t.Cleanup(cancel)
@@ -74,7 +80,7 @@ func setup(t *testing.T) fixture {
 		}
 	})
 	cfg.ConnConfig.RuntimeParams["search_path"] = schema
-	tracer, err := postgres.NewTracer(tracenoop.NewTracerProvider(), noop.NewMeterProvider())
+	tracer, err := postgres.NewTracer(tp, noop.NewMeterProvider())
 	if err != nil {
 		t.Fatal(err)
 	}
