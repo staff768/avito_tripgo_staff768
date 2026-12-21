@@ -27,3 +27,5 @@ type (
 	observer interface{ PositionSaved(ctx context.Context) }
 	clock    interface{ Now() time.Time }
 )
+
+type invalidator interface{ Invalidate(uuid.UUID) }

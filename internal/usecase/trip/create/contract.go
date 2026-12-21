@@ -5,6 +5,8 @@ import (
 	"context"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/staff768/avito_tripgo_staff768/internal/model"
 )
 
@@ -23,3 +25,5 @@ type (
 	}
 	clock interface{ Now() time.Time }
 )
+
+type invalidator interface{ Invalidate(uuid.UUID) }

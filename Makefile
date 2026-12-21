@@ -7,6 +7,13 @@ GOOSE := go tool goose -dir $(MIGRATIONS_DIR) postgres "$(DATABASE_URL)"
 .PHONY: generate build run test migrate migrate-up migrate-down migrate-status lint test-integration test-mutation
 
 generate:
+	@set -e; tools_dir=$$(mktemp -d); trap 'rm -rf "$$tools_dir"' EXIT; \
+	go build -o "$$tools_dir/protoc-gen-go" google.golang.org/protobuf/cmd/protoc-gen-go; \
+	go build -o "$$tools_dir/protoc-gen-go-grpc" google.golang.org/grpc/cmd/protoc-gen-go-grpc; \
+	PATH="$$tools_dir:$$PATH" protoc -I contracts/proto \
+	  --go_out=internal/generated --go_opt=paths=source_relative \
+	  --go-grpc_out=internal/generated --go-grpc_opt=paths=source_relative \
+	  contracts/proto/trip/v1/trip_service.proto contracts/proto/push/v1/push.proto
 	go generate ./internal/...
 	go tool oapi-codegen \
 	-generate types,chi-server \

@@ -11,6 +11,7 @@ import (
 )
 
 type Usecase struct {
+	cache    invalidator
 	tx       txManager
 	repo     repository
 	queue    queue
@@ -18,8 +19,8 @@ type Usecase struct {
 	clock    clock
 }
 
-func New(tx txManager, repo repository, queue queue, observer observer, clock clock) *Usecase {
-	return &Usecase{tx: tx, repo: repo, queue: queue, observer: observer, clock: clock}
+func New(tx txManager, cache invalidator, repo repository, queue queue, observer observer, clock clock) *Usecase {
+	return &Usecase{tx: tx, cache: cache, repo: repo, queue: queue, observer: observer, clock: clock}
 }
 
 func (u *Usecase) Save(ctx context.Context, position model.Position) (model.Position, error) {
@@ -39,6 +40,7 @@ func (u *Usecase) Save(ctx context.Context, position model.Position) (model.Posi
 		return model.Position{}, fmt.Errorf("save position: %w", err)
 	}
 
+	u.cache.Invalidate(position.TripID)
 	u.queue.Cancel(ctx, position.TripID)
 	u.observer.PositionSaved(ctx)
 	return saved, nil

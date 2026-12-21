@@ -26,3 +26,5 @@ type (
 	}
 	clock interface{ Now() time.Time }
 )
+
+type invalidator interface{ Invalidate(uuid.UUID) }
