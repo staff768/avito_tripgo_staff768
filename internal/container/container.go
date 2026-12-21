@@ -34,10 +34,12 @@ import (
 	finishhttp "github.com/staff768/avito_tripgo_staff768/internal/http/trip/finish"
 	gethttp "github.com/staff768/avito_tripgo_staff768/internal/http/trip/get"
 	positionhttp "github.com/staff768/avito_tripgo_staff768/internal/http/trip/positions"
+	"github.com/staff768/avito_tripgo_staff768/internal/infra/cache"
 	"github.com/staff768/avito_tripgo_staff768/internal/infra/clock"
 	"github.com/staff768/avito_tripgo_staff768/internal/infra/kafka"
 	"github.com/staff768/avito_tripgo_staff768/internal/infra/postgres"
 	"github.com/staff768/avito_tripgo_staff768/internal/infra/postgres/transaction"
+	"github.com/staff768/avito_tripgo_staff768/internal/infra/retry"
 	"github.com/staff768/avito_tripgo_staff768/internal/infra/telemetry"
 	repository "github.com/staff768/avito_tripgo_staff768/internal/repository/trip"
 	"github.com/staff768/avito_tripgo_staff768/internal/server"
@@ -49,6 +51,7 @@ import (
 )
 
 type Container struct {
+	stopCache     func(context.Context) error
 	Server        *http.Server
 	GRPC          *grpc.Server
 	Logger        *slog.Logger
@@ -103,8 +106,16 @@ func New(ctx context.Context, cfg *config.Config) (_ *Container, resultErr error
 	if err := signals.RegisterActiveTrips(trips); err != nil {
 		return nil, err
 	}
-	createUC := create.New(tx, trips, history, clock.Clock{}, signals, logger)
-	getUC := get.New(trips)
+	cached, err := cache.New(trips, cfg.Cache, signals.Meter)
+	if err != nil {
+		return nil, err
+	}
+	retries, err := retry.New(cfg.Retry, logger, signals.Meter)
+	if err != nil {
+		return nil, err
+	}
+	createUC := create.New(tx, cached, trips, history, clock.Clock{}, signals, logger)
+	getUC := get.New(cached)
 	stack, err := middleware.New(logger, signals.Tracer, signals.Meter, signals.Propagator)
 	if err != nil {
 		return nil, err
@@ -113,7 +124,7 @@ func New(ctx context.Context, cfg *config.Config) (_ *Container, resultErr error
 	if err != nil {
 		return nil, err
 	}
-	pushClient, err := push.New(cfg.PushGRPCAddr, cfg.PushRequestTimeout, signals.Tracer, signals.Meter, signals.Propagator)
+	pushClient, err := push.New(cfg, retries, signals.Tracer, signals.Meter, signals.Propagator)
 	if err != nil {
 		return nil, err
 	}
@@ -130,7 +141,7 @@ func New(ctx context.Context, cfg *config.Config) (_ *Container, resultErr error
 		return nil, err
 	}
 	subscriptions := positionusecase.NewSubscriptions(positionStreamBuffer)
-	positionUC := positionusecase.WithSubscriptions(positionusecase.New(tx, trips, positions, signals, clock.Clock{}), getUC, subscriptions)
+	positionUC := positionusecase.WithSubscriptions(positionusecase.New(tx, cached, trips, positions, signals, clock.Clock{}), getUC, subscriptions)
 	producer, err := kafka.NewProducer(cfg.BrokerBrokers, cfg.BrokerRequestTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("create Kafka producer: %w", err)
@@ -140,14 +151,14 @@ func New(ctx context.Context, cfg *config.Config) (_ *Container, resultErr error
 			producer.Close()
 		}
 	}()
-	publisher, err := kafka.NewPublisher(producer, cfg.TripEventsTopic, cfg.BrokerRequestTimeout, logger, signals.Tracer, signals.Meter)
+	publisher, err := kafka.NewPublisher(producer, retries, cfg.TripEventsTopic, cfg.BrokerRequestTimeout, logger, signals.Tracer, signals.Meter)
 	if err != nil {
 		return nil, err
 	}
 	if err := kafka.RegisterLag(signals.Meter, producer, cfg.ConsumerGroup, cfg.TripCommandsTopic, cfg.BrokerRequestTimeout); err != nil {
 		return nil, fmt.Errorf("register consumer lag: %w", err)
 	}
-	finishUC := finish.PublishAfter(finish.New(tx, trips, history, clock.Clock{}, signals, logger), publisher, subscriptions)
+	finishUC := finish.PublishAfter(finish.New(tx, cached, trips, history, clock.Clock{}, signals, logger), publisher, subscriptions)
 	router := transport.New(createhttp.New(createUC, logger), gethttp.New(getUC, logger), finishhttp.New(finishUC, logger),
 		health.New(pool, cfg.DatabaseQueryTimeout, logger), positionhttp.New(positionUC, logger), logger)
 
@@ -171,11 +182,12 @@ func New(ctx context.Context, cfg *config.Config) (_ *Container, resultErr error
 	if err != nil {
 		return nil, err
 	}
+	stopCache := cached.Start(context.WithoutCancel(ctx), logger)
 	consumer.Start(context.WithoutCancel(ctx))
 	positions.Start(context.WithoutCancel(ctx), positionworker.NewTicker(cfg.PositionCheckInterval))
 	return &Container{
 		Server: server.New(cfg, stack.Wrap(router)), GRPC: rpcServer, Logger: logger, health: rpcHealth,
-		pool: pool, telemetry: signals, positions: positions, push: pushClient, producer: producer, consumer: consumer, subscriptions: subscriptions,
+		stopCache: stopCache, pool: pool, telemetry: signals, positions: positions, push: pushClient, producer: producer, consumer: consumer, subscriptions: subscriptions,
 	}, nil
 }
 
@@ -184,7 +196,7 @@ func (c *Container) Close(ctx context.Context) error {
 	consumerDone := make(chan error, 1)
 	go func() { consumerDone <- c.consumer.Shutdown(ctx) }()
 	positionsErr := c.positions.Shutdown(ctx)
-	backgroundErr := errors.Join(positionsErr, <-consumerDone)
+	backgroundErr := errors.Join(positionsErr, <-consumerDone, c.stopCache(ctx))
 	pushErr := c.push.Close()
 	telemetryErr := c.telemetry.Shutdown(ctx)
 	c.producer.Close()

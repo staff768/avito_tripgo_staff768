@@ -50,11 +50,13 @@ func TestExecute(t *testing.T) {
 					return tc.historyErr
 				})
 			}
+			cache := NewMockinvalidator(ctrl)
 			if tc.repoErr == nil && tc.historyErr == nil {
+				cache.EXPECT().Invalidate(id)
 				observer.EXPECT().Completed(gomock.Any())
 			}
 			var logs bytes.Buffer
-			uc := finish.New(tx, trips, history, clock, observer, slog.New(slog.NewJSONHandler(&logs, nil)))
+			uc := finish.New(tx, cache, trips, history, clock, observer, slog.New(slog.NewJSONHandler(&logs, nil)))
 			result, err := uc.Execute(context.Background(), id)
 			wantErr := tc.repoErr
 			if wantErr == nil {
@@ -81,7 +83,7 @@ func TestTransactionFailure(t *testing.T) {
 
 	failure := errors.New("begin failed")
 	tx.EXPECT().Do(gomock.Any(), gomock.Any()).Return(failure)
-	uc := finish.New(tx, trips, history, clock, observer, slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	uc := finish.New(tx, NewMockinvalidator(ctrl), trips, history, clock, observer, slog.New(slog.NewJSONHandler(io.Discard, nil)))
 	_, err := uc.Execute(context.Background(), id)
 	if !errors.Is(err, failure) {
 		t.Fatalf("got %v", err)
@@ -107,7 +109,7 @@ func TestFinishPreconditions(t *testing.T) {
 			if tc.err == nil {
 				clock.EXPECT().Now().Return(time.Now())
 			}
-			uc := finish.New(tx, trips, NewMockhistoryRepository(ctrl), clock, NewMockobserver(ctrl), slog.New(slog.NewJSONHandler(io.Discard, nil)))
+			uc := finish.New(tx, NewMockinvalidator(ctrl), trips, NewMockhistoryRepository(ctrl), clock, NewMockobserver(ctrl), slog.New(slog.NewJSONHandler(io.Discard, nil)))
 			_, err := uc.Execute(context.Background(), id)
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("got %v", err)

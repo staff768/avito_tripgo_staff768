@@ -23,9 +23,11 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/staff768/avito_tripgo_staff768/internal/config"
 	"github.com/staff768/avito_tripgo_staff768/internal/consumer/tripcommands"
 	"github.com/staff768/avito_tripgo_staff768/internal/infra/clock"
 	"github.com/staff768/avito_tripgo_staff768/internal/infra/kafka"
+	"github.com/staff768/avito_tripgo_staff768/internal/infra/retry"
 	repository "github.com/staff768/avito_tripgo_staff768/internal/repository/trip"
 	"github.com/staff768/avito_tripgo_staff768/internal/usecase/trip/create"
 )
@@ -68,11 +70,15 @@ func TestKafkaCommands(t *testing.T) {
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	mp := noop.NewMeterProvider()
-	publisher, err := kafka.NewPublisher(producer, topic+".events", 3*time.Second, logger, tp, mp)
+	retries, err := retry.New(config.Retry{MaxAttempts: 3, Initial: time.Millisecond, Max: time.Second, Multiplier: 2, Jitter: 0.2}, logger, mp)
 	if err != nil {
 		t.Fatal(err)
 	}
-	creates := create.New(f.tx, f.trips, f.history, clock.Clock{}, tripObserver{}, logger)
+	publisher, err := kafka.NewPublisher(producer, retries, topic+".events", 3*time.Second, logger, tp, mp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	creates := create.New(f.tx, tripCache(t, f), f.trips, f.history, clock.Clock{}, tripObserver{}, logger)
 	commands := create.NewCommandUsecase(creates, repository.NewInbox(f.tx, 3*time.Second))
 	handler, err := tripcommands.New(commands, publisher, dlq, logger, tp, mp)
 	if err != nil {

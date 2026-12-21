@@ -14,6 +14,7 @@ import (
 	reflect "reflect"
 	time "time"
 
+	uuid "github.com/google/uuid"
 	model "github.com/staff768/avito_tripgo_staff768/internal/model"
 	gomock "go.uber.org/mock/gomock"
 )
@@ -205,4 +206,40 @@ func (m *Mockclock) Now() time.Time {
 func (mr *MockclockMockRecorder) Now() *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Now", reflect.TypeOf((*Mockclock)(nil).Now))
+}
+
+// Mockinvalidator is a mock of invalidator interface.
+type Mockinvalidator struct {
+	ctrl     *gomock.Controller
+	recorder *MockinvalidatorMockRecorder
+	isgomock struct{}
+}
+
+// MockinvalidatorMockRecorder is the mock recorder for Mockinvalidator.
+type MockinvalidatorMockRecorder struct {
+	mock *Mockinvalidator
+}
+
+// NewMockinvalidator creates a new mock instance.
+func NewMockinvalidator(ctrl *gomock.Controller) *Mockinvalidator {
+	mock := &Mockinvalidator{ctrl: ctrl}
+	mock.recorder = &MockinvalidatorMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *Mockinvalidator) EXPECT() *MockinvalidatorMockRecorder {
+	return m.recorder
+}
+
+// Invalidate mocks base method.
+func (m *Mockinvalidator) Invalidate(arg0 uuid.UUID) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "Invalidate", arg0)
+}
+
+// Invalidate indicates an expected call of Invalidate.
+func (mr *MockinvalidatorMockRecorder) Invalidate(arg0 any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Invalidate", reflect.TypeOf((*Mockinvalidator)(nil).Invalidate), arg0)
 }

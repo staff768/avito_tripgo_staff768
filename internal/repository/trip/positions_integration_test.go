@@ -13,8 +13,11 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel/metric/noop"
 
+	"github.com/staff768/avito_tripgo_staff768/internal/config"
 	domain "github.com/staff768/avito_tripgo_staff768/internal/domain/trip"
+	"github.com/staff768/avito_tripgo_staff768/internal/infra/cache"
 	"github.com/staff768/avito_tripgo_staff768/internal/infra/clock"
 	"github.com/staff768/avito_tripgo_staff768/internal/model"
 	repository "github.com/staff768/avito_tripgo_staff768/internal/repository/trip"
@@ -51,8 +54,9 @@ func TestPositionsTransactionAndOrder(t *testing.T) {
 	effects := &positionEffects{}
 	hub := positions.NewSubscriptions(1)
 	t.Cleanup(hub.Close)
-	lookup := get.New(f.trips)
-	usecase := positions.WithSubscriptions(positions.New(f.tx, f.trips, effects, effects, clock.Clock{}), lookup, hub)
+	cached := tripCache(t, f)
+	lookup := get.New(cached)
+	usecase := positions.WithSubscriptions(positions.New(f.tx, cached, f.trips, effects, effects, clock.Clock{}), lookup, hub)
 	trip, err := f.trips.Create(f.ctx, newTrip(t, uuid.New()))
 	if err != nil {
 		t.Fatal(err)
@@ -82,7 +86,7 @@ func TestPositionsTransactionAndOrder(t *testing.T) {
 	}
 	forced := errors.New("fail after inserting point")
 	failing := positions.WithSubscriptions(
-		positions.New(f.tx, failingPositionRepository{TripRepository: f.trips, err: forced}, effects, effects, clock.Clock{}),
+		positions.New(f.tx, cached, failingPositionRepository{TripRepository: f.trips, err: forced}, effects, effects, clock.Clock{}),
 		lookup, hub,
 	)
 	_, err = failing.Save(f.ctx, model.Position{TripID: trip.ID, RecordedAt: latest.Add(time.Second)})
@@ -94,7 +98,7 @@ func TestPositionsTransactionAndOrder(t *testing.T) {
 		t.Fatalf("rolled-back position was published: %+v", point)
 	default:
 	}
-	fetched, err := f.trips.GetByID(f.ctx, trip.ID)
+	fetched, err := lookup.Execute(f.ctx, trip.ID)
 	if err != nil || fetched.LastPositionAt == nil || !fetched.LastPositionAt.Equal(latest) {
 		t.Fatalf("last position = %v, error = %v", fetched.LastPositionAt, err)
 	}
@@ -139,12 +143,13 @@ func TestFinishWaitsForCommittedPositionNotification(t *testing.T) {
 	f := setup(t)
 	hub := positions.NewSubscriptions(1)
 	t.Cleanup(hub.Close)
+	cached := tripCache(t, f)
 	observer := blockedPositionObserver{committed: make(chan struct{}), release: make(chan struct{})}
 	save := positions.WithSubscriptions(
-		positions.New(f.tx, f.trips, &positionEffects{}, observer, clock.Clock{}), get.New(f.trips), hub,
+		positions.New(f.tx, cached, f.trips, &positionEffects{}, observer, clock.Clock{}), get.New(cached), hub,
 	)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	complete := finish.PublishAfter(finish.New(f.tx, f.trips, f.history, clock.Clock{}, finishEffects{}, logger), finishEffects{}, hub)
+	complete := finish.PublishAfter(finish.New(f.tx, cached, f.trips, f.history, clock.Clock{}, finishEffects{}, logger), finishEffects{}, hub)
 	trip, err := f.trips.Create(f.ctx, newTrip(t, uuid.New()))
 	if err != nil {
 		t.Fatal(err)
@@ -177,11 +182,19 @@ func TestFinishWaitsForCommittedPositionNotification(t *testing.T) {
 		t.Fatalf("finish while notification was pending: %v", err)
 	}
 	close(observer.release)
+	active, err := cached.GetByID(f.ctx, trip.ID)
+	if err != nil || active.Status != domain.StatusActive || active.LastPositionAt == nil {
+		t.Fatalf("before finish: %+v, %v", active, err)
+	}
 	if _, err := complete.Execute(f.ctx, trip.ID); err != nil {
 		t.Fatal(err)
 	}
 	if point, ok := <-sub.Updates(); !ok || point.TripID != trip.ID {
 		t.Fatalf("subscription lost the committed point: %v", point)
+	}
+	fetched, err := cached.GetByID(f.ctx, trip.ID)
+	if err != nil || fetched.Status != domain.StatusCompleted {
+		t.Fatalf("after finish: %+v, %v", fetched, err)
 	}
 	if _, ok := <-sub.Updates(); ok {
 		t.Fatal("finished subscription remains open")
@@ -195,7 +208,8 @@ func TestStaleTrips(t *testing.T) {
 		t.Fatal(err)
 	}
 	effects := &positionEffects{}
-	usecase := positions.New(f.tx, f.trips, effects, effects, clock.Clock{})
+	cached := tripCache(t, f)
+	usecase := positions.New(f.tx, cached, f.trips, effects, effects, clock.Clock{})
 	withPosition := createTripAt(t, f, now.Add(-5*time.Minute))
 	withoutPosition := createTripAt(t, f, now.Add(-3*time.Minute))
 	justStarted := createTripAt(t, f, now)
@@ -265,4 +279,13 @@ func createTripAt(t *testing.T, f fixture, at time.Time) model.Trip {
 		t.Fatal(err)
 	}
 	return created
+}
+
+func tripCache(t *testing.T, f fixture) *cache.Cache {
+	t.Helper()
+	cached, err := cache.New(f.trips, config.Cache{Shards: 2, MaxEntries: 10, TTL: time.Minute}, noop.NewMeterProvider())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cached
 }

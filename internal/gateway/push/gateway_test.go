@@ -4,6 +4,7 @@ package push
 
 import (
 	"context"
+	"log/slog"
 	"testing"
 	"time"
 
@@ -17,7 +18,9 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
+	"github.com/staff768/avito_tripgo_staff768/internal/config"
 	pushv1 "github.com/staff768/avito_tripgo_staff768/internal/generated/push/v1"
+	"github.com/staff768/avito_tripgo_staff768/internal/infra/retry"
 	"github.com/staff768/avito_tripgo_staff768/internal/model"
 )
 
@@ -31,7 +34,12 @@ func TestRequestPosition(t *testing.T) {
 					t.Error(err)
 				}
 			})
-			gateway, err := New("localhost:9090", time.Second, tp, noop.NewMeterProvider(), propagation.TraceContext{})
+			cfg := &config.Config{PushGRPCAddr: "localhost:9090", PushRequestTimeout: time.Second, PushRateLimitRPS: 10, PushRateLimitBurst: 1, Breaker: config.Breaker{Failures: 2}}
+			policy, err := retry.New(config.Retry{MaxAttempts: 1}, slog.Default(), noop.NewMeterProvider())
+			if err != nil {
+				t.Fatal(err)
+			}
+			gateway, err := New(cfg, policy, tp, noop.NewMeterProvider(), propagation.TraceContext{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -43,7 +51,7 @@ func TestRequestPosition(t *testing.T) {
 			client := NewMockPushServiceClient(gomock.NewController(t))
 			gateway.client = client
 			trip := model.StaleTrip{ID: uuid.New(), DriverID: uuid.New()}
-			client.EXPECT().SendPush(gomock.Any(), gomock.Any()).DoAndReturn(
+			client.EXPECT().SendPush(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
 				func(ctx context.Context, req *pushv1.SendPushRequest, _ ...grpc.CallOption) (*pushv1.SendPushResponse, error) {
 					md, _ := metadata.FromOutgoingContext(ctx)
 					if _, ok := ctx.Deadline(); !ok || len(md.Get("traceparent")) != 1 {

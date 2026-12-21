@@ -54,11 +54,13 @@ func TestExecute(t *testing.T) {
 					return tc.historyErr
 				})
 			}
+			cache := NewMockinvalidator(ctrl)
 			if tc.repoErr == nil && tc.historyErr == nil {
+				cache.EXPECT().Invalidate(gomock.Any())
 				observer.EXPECT().Created(gomock.Any())
 			}
 			var logs bytes.Buffer
-			uc := create.New(tx, trips, history, clock, observer, slog.New(slog.NewJSONHandler(&logs, nil)))
+			uc := create.New(tx, cache, trips, history, clock, observer, slog.New(slog.NewJSONHandler(&logs, nil)))
 			result, err := uc.Execute(context.Background(), params)
 			wantErr := tc.repoErr
 			if wantErr == nil {
@@ -85,7 +87,7 @@ func TestTransactionFailure(t *testing.T) {
 	clock.EXPECT().Now().Return(time.Now())
 	failure := errors.New("begin failed")
 	tx.EXPECT().Do(gomock.Any(), gomock.Any()).Return(failure)
-	uc := create.New(tx, trips, history, clock, observer, slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	uc := create.New(tx, NewMockinvalidator(ctrl), trips, history, clock, observer, slog.New(slog.NewJSONHandler(io.Discard, nil)))
 	_, err := uc.Execute(context.Background(), params)
 	if !errors.Is(err, failure) {
 		t.Fatalf("got %v", err)
@@ -96,7 +98,7 @@ func TestInvalidParams(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	clock := NewMockclock(ctrl)
 	clock.EXPECT().Now().Return(time.Now())
-	uc := create.New(NewMocktxManager(ctrl), NewMocktripRepository(ctrl), NewMockhistoryRepository(ctrl), clock, NewMockobserver(ctrl), slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	uc := create.New(NewMocktxManager(ctrl), NewMockinvalidator(ctrl), NewMocktripRepository(ctrl), NewMockhistoryRepository(ctrl), clock, NewMockobserver(ctrl), slog.New(slog.NewJSONHandler(io.Discard, nil)))
 	_, err := uc.Execute(context.Background(), model.CreateTripParams{})
 	var validation *domain.ValidationError
 	if !errors.As(err, &validation) {

@@ -12,6 +12,7 @@ import (
 )
 
 type Usecase struct {
+	cache    invalidator
 	tx       txManager
 	trips    tripRepository
 	history  historyRepository
@@ -20,8 +21,8 @@ type Usecase struct {
 	logger   *slog.Logger
 }
 
-func New(tx txManager, trips tripRepository, history historyRepository, clock clock, observer observer, logger *slog.Logger) *Usecase {
-	return &Usecase{tx: tx, trips: trips, history: history, clock: clock, observer: observer, logger: logger}
+func New(tx txManager, cache invalidator, trips tripRepository, history historyRepository, clock clock, observer observer, logger *slog.Logger) *Usecase {
+	return &Usecase{tx: tx, cache: cache, trips: trips, history: history, clock: clock, observer: observer, logger: logger}
 }
 
 func (u *Usecase) Execute(ctx context.Context, params model.CreateTripParams) (model.Trip, error) {
@@ -54,6 +55,7 @@ func (u *Usecase) persist(ctx context.Context, entity domain.Trip) (model.Trip, 
 }
 
 func (u *Usecase) created(ctx context.Context, result model.Trip) {
+	u.cache.Invalidate(result.ID)
 	u.observer.Created(ctx)
 	u.logger.InfoContext(ctx, "trip created", "trip_id", result.ID.String())
 }

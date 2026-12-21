@@ -41,21 +41,14 @@ func (m *Mockproducer) EXPECT() *MockproducerMockRecorder {
 	return m.recorder
 }
 
-// ProduceSync mocks base method.
-func (m *Mockproducer) ProduceSync(arg0 context.Context, arg1 ...*kgo.Record) kgo.ProduceResults {
+// Produce mocks base method.
+func (m *Mockproducer) Produce(arg0 context.Context, arg1 *kgo.Record, arg2 func(*kgo.Record, error)) {
 	m.ctrl.T.Helper()
-	varargs := []any{arg0}
-	for _, a := range arg1 {
-		varargs = append(varargs, a)
-	}
-	ret := m.ctrl.Call(m, "ProduceSync", varargs...)
-	ret0, _ := ret[0].(kgo.ProduceResults)
-	return ret0
+	m.ctrl.Call(m, "Produce", arg0, arg1, arg2)
 }
 
-// ProduceSync indicates an expected call of ProduceSync.
-func (mr *MockproducerMockRecorder) ProduceSync(arg0 any, arg1 ...any) *gomock.Call {
+// Produce indicates an expected call of Produce.
+func (mr *MockproducerMockRecorder) Produce(arg0, arg1, arg2 any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	varargs := append([]any{arg0}, arg1...)
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ProduceSync", reflect.TypeOf((*Mockproducer)(nil).ProduceSync), varargs...)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Produce", reflect.TypeOf((*Mockproducer)(nil).Produce), arg0, arg1, arg2)
 }

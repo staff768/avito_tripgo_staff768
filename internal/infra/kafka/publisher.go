@@ -4,11 +4,13 @@ package kafka
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -16,16 +18,18 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/staff768/avito_tripgo_staff768/internal/infra/retry"
 	"github.com/staff768/avito_tripgo_staff768/internal/model"
 )
 
 const completedType = "trip.completed"
 
 type producer interface {
-	ProduceSync(context.Context, ...*kgo.Record) kgo.ProduceResults
+	Produce(context.Context, *kgo.Record, func(*kgo.Record, error))
 }
 
 type Publisher struct {
+	retries   *retry.Policy
 	client    producer
 	topic     string
 	timeout   time.Duration
@@ -44,7 +48,7 @@ func NewProducer(brokers []string, timeout time.Duration) (*kgo.Client, error) {
 	)
 }
 
-func NewPublisher(client producer, topic string, timeout time.Duration, logger *slog.Logger, tp trace.TracerProvider, mp metric.MeterProvider) (*Publisher, error) {
+func NewPublisher(client producer, retries *retry.Policy, topic string, timeout time.Duration, logger *slog.Logger, tp trace.TracerProvider, mp metric.MeterProvider) (*Publisher, error) {
 	meter := mp.Meter("tripgo/kafka")
 	duration, err := meter.Float64Histogram("messaging.publish.duration", metric.WithUnit("s"))
 	if err != nil {
@@ -55,7 +59,7 @@ func NewPublisher(client producer, topic string, timeout time.Duration, logger *
 		return nil, fmt.Errorf("create event counter: %w", err)
 	}
 	return &Publisher{
-		client: client, topic: topic, timeout: timeout, logger: logger,
+		client: client, retries: retries, topic: topic, timeout: timeout, logger: logger,
 		tracer: tp.Tracer("tripgo/kafka"), duration: duration, published: published,
 	}, nil
 }
@@ -81,7 +85,17 @@ func (p *Publisher) Write(ctx context.Context, record *kgo.Record) error {
 	ctx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
 	start := time.Now()
-	err := p.client.ProduceSync(ctx, record).FirstErr()
+	err := p.retries.Do(ctx, "kafka.publish", func(attempt context.Context) error {
+		copyRecord := *record
+		result := make(chan error, 1)
+		p.client.Produce(attempt, &copyRecord, func(_ *kgo.Record, err error) { result <- err })
+		select {
+		case <-attempt.Done():
+			return attempt.Err()
+		case err := <-result:
+			return err
+		}
+	}, classify)
 	p.duration.Record(ctx, time.Since(start).Seconds(), metric.WithAttributes(destination))
 	if err != nil {
 		span.RecordError(err)
@@ -115,4 +129,10 @@ func completedRecord(topic string, trip model.Trip) (*kgo.Record, error) {
 		{Key: "event_id", Value: []byte(eventID)},
 		{Key: "content-type", Value: []byte("application/json")},
 	}}, nil
+}
+
+func classify(err error) (time.Duration, bool) {
+	return retry.Backoff, kerr.IsRetriable(err) || kgo.IsRetryableBrokerErr(err) ||
+		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, kgo.ErrRecordTimeout) ||
+		errors.Is(err, kgo.ErrRecordRetries)
 }

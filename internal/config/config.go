@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/url"
 	"os"
 	"strings"
@@ -13,7 +14,33 @@ import (
 	"github.com/joho/godotenv"
 )
 
+type Retry struct {
+	MaxAttempts int           `env:"PUSH_RETRY_MAX_ATTEMPTS" envDefault:"3"`
+	Initial     time.Duration `env:"PUSH_BACKOFF_INITIAL" envDefault:"100ms"`
+	Max         time.Duration `env:"PUSH_BACKOFF_MAX" envDefault:"2s"`
+	Multiplier  float64       `env:"PUSH_BACKOFF_MULTIPLIER" envDefault:"2.0"`
+	Jitter      float64       `env:"PUSH_BACKOFF_JITTER" envDefault:"0.2"`
+}
+
+type Breaker struct {
+	Failures    int           `env:"PUSH_BREAKER_FAILURES" envDefault:"5"`
+	OpenTimeout time.Duration `env:"PUSH_BREAKER_OPEN_TIMEOUT" envDefault:"10s"`
+	Successes   int           `env:"PUSH_BREAKER_SUCCESSES" envDefault:"2"`
+}
+
+type Cache struct {
+	TTL        time.Duration `env:"CACHE_TTL" envDefault:"30s"`
+	MaxEntries int           `env:"CACHE_MAX_ENTRIES" envDefault:"10000"`
+	Shards     int           `env:"CACHE_SHARDS" envDefault:"16"`
+}
+
 type Config struct {
+	Retry              Retry
+	Breaker            Breaker
+	Cache              Cache
+	PushRateLimitRPS   int `env:"PUSH_RATE_LIMIT_RPS" envDefault:"20"`
+	PushRateLimitBurst int `env:"PUSH_RATE_LIMIT_BURST" envDefault:"40"`
+
 	OTelServiceName    string        `env:"OTEL_SERVICE_NAME" envDefault:"trip-service"`
 	ServiceVersion     string        `env:"SERVICE_VERSION" envDefault:"local"`
 	OTelEndpoint       string        `env:"OTEL_EXPORTER_OTLP_ENDPOINT,required"`
@@ -99,6 +126,9 @@ func (c *Config) Validate() error {
 	if c.PositionScanBatchSize <= 0 {
 		return errors.New("POSITION_SCAN_BATCH_SIZE must be positive")
 	}
+	if err := c.validateResilience(); err != nil {
+		return err
+	}
 	if err := c.validateMessaging(); err != nil {
 		return err
 	}
@@ -145,6 +175,33 @@ func (c *Config) validateMessaging() error {
 	}
 	if c.TripEventsTopic == c.TripCommandsTopic || c.TripEventsTopic == c.TripCommandsDLQTopic || c.TripCommandsTopic == c.TripCommandsDLQTopic {
 		return errors.New("event, command and DLQ topics must be distinct")
+	}
+	return nil
+}
+
+func (c *Config) validateResilience() error {
+	for name, value := range map[string]int{
+		"PUSH_RETRY_MAX_ATTEMPTS": c.Retry.MaxAttempts, "PUSH_RATE_LIMIT_RPS": c.PushRateLimitRPS,
+		"PUSH_RATE_LIMIT_BURST": c.PushRateLimitBurst, "PUSH_BREAKER_FAILURES": c.Breaker.Failures,
+		"PUSH_BREAKER_SUCCESSES": c.Breaker.Successes, "CACHE_SHARDS": c.Cache.Shards,
+	} {
+		if value <= 0 {
+			return fmt.Errorf("%s must be positive", name)
+		}
+	}
+	switch {
+	case c.Retry.Initial <= 0 || c.Retry.Max < c.Retry.Initial:
+		return errors.New("expected 0 < PUSH_BACKOFF_INITIAL <= PUSH_BACKOFF_MAX")
+	case !(c.Retry.Multiplier > 1 && c.Retry.Multiplier <= math.MaxFloat64):
+		return errors.New("PUSH_BACKOFF_MULTIPLIER must be finite and greater than 1")
+	case !(c.Retry.Jitter > 0 && c.Retry.Jitter <= 1):
+		return errors.New("PUSH_BACKOFF_JITTER must be in (0, 1]")
+	case c.Breaker.OpenTimeout <= 0:
+		return errors.New("PUSH_BREAKER_OPEN_TIMEOUT must be positive")
+	case c.Cache.MaxEntries < c.Cache.Shards:
+		return errors.New("CACHE_MAX_ENTRIES must be at least CACHE_SHARDS")
+	case c.Cache.TTL <= 0:
+		return errors.New("CACHE_TTL must be positive")
 	}
 	return nil
 }
